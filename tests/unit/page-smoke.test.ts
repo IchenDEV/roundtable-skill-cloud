@@ -21,7 +21,7 @@ describe("page smoke", () => {
 
   it("renders roundtable page shell", () => {
     const html = renderToStaticMarkup(createElement(RoundtableClient, { skills: [], initialTopic: "题目" }));
-    expect(html).toContain("今日所议");
+    expect(html).toContain("本席议题");
     expect(html).toContain("讨论席名录尚未备好");
   });
 

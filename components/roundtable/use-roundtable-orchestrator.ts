@@ -2,61 +2,59 @@
 
 import { useCallback, useRef, useState } from "react";
 import {
-  consumeTurnStream,
+  consumeAdvanceStream,
   persistRoundtableState,
-  type DispatchStep,
+  saveRoundtableStateLocally,
 } from "@/lib/orchestrator/client/consume-turn-stream";
+import { prepareStateForAdvance, requestForPreparedState } from "@/lib/orchestrator/advance-roundtable-state";
 import {
   buildModeratorActiveTurn,
   buildParticipantActiveTurn,
   type RoundtableActiveTurn,
 } from "@/lib/roundtable/active-turn";
-import {
-  checkpointForStep,
-  createRoundCheckpoint,
-  createSynthesisCheckpoint,
-  markStateInterrupted,
-  markStateRunning,
-  STREAM_INTERRUPTED_MESSAGE,
-} from "@/lib/roundtable/run-checkpoint";
-import type { DebateAction, RoundtableState } from "@/lib/spec/schema";
+import { markStateInterrupted, STREAM_INTERRUPTED_MESSAGE } from "@/lib/roundtable/run-checkpoint";
+import type { DispatchStep, RoundtableState, TurnRequest } from "@/lib/spec/schema";
 
-function isAbortError(err: unknown): boolean {
-  if (err instanceof DOMException) return err.name === "AbortError";
-  if (!(err instanceof Error)) return false;
-  return err.name === "AbortError" || /abort/i.test(err.message);
-}
-
-function isDebateSpeakerAction(action: DebateAction | undefined): action is "attack" | "defend" {
-  return action === "attack" || action === "defend";
+function isAbortError(error: unknown): boolean {
+  if (error instanceof DOMException) return error.name === "AbortError";
+  if (!(error instanceof Error)) return false;
+  return error.name === "AbortError" || /abort/i.test(error.message);
 }
 
 function formatDebateStepLabel(step: DispatchStep) {
-  const actor = step.skillId;
-  const target = step.target;
-  const action = step.action;
-
-  if (action === "attack") return target ? `${actor} 追打 ${target}` : `${actor} 发起质询`;
-  if (action === "defend") return target ? `${actor} 回应 ${target}` : `${actor} 当场应答`;
-  if (action === "judge") return target ? `主持插刀：判 ${actor} vs ${target}` : "主持插刀";
-  return actor;
+  if (step.action === "attack") return step.target ? `${step.skillId} 追打 ${step.target}` : `${step.skillId} 发起质询`;
+  if (step.action === "defend") return step.target ? `${step.skillId} 回应 ${step.target}` : `${step.skillId} 当场应答`;
+  if (step.action === "judge") return step.target ? `主持插刀：判 ${step.skillId} vs ${step.target}` : "主持插刀";
+  return step.skillId;
 }
 
-async function publishProgress(state: RoundtableState, cbs: OrchestratorCallbacks) {
-  cbs.onStateChange(state);
-  await persistRoundtableState(state);
+function labelForTurn(request: TurnRequest) {
+  if (request.step === "moderator_open") return "主持开场";
+  if (request.step === "moderator_wrap") return "主持整理";
+  if (request.step === "synthesis") return "整理结案";
+  if (request.step === "moderator_judge") return formatDebateStepLabel(request as DispatchStep);
+  return request.state.mode === "debate"
+    ? formatDebateStepLabel(request as DispatchStep)
+    : (request.skillId ?? "列席发言");
 }
 
-function defaultRoundSteps(state: RoundtableState): DispatchStep[] {
-  return state.participantSkillIds.map((skillId) => ({ skillId }));
+function activeTurnForRequest(request: TurnRequest): RoundtableActiveTurn {
+  const dispatch = {
+    skillId: request.skillId ?? "",
+    target: request.target,
+    directive: request.directive,
+    action: request.action,
+  };
+  if (request.step === "participant") return buildParticipantActiveTurn(dispatch);
+  return buildModeratorActiveTurn(request.step, request.step === "moderator_judge" ? dispatch : undefined);
 }
 
 export type OrchestratorCallbacks = {
-  onStateChange: (s: RoundtableState) => void;
+  onStateChange: (state: RoundtableState) => void;
   onToken: (role: "moderator" | "speaker", text: string, skillId?: string) => void;
   onTurnComplete: () => void;
   onRoundComplete: () => void;
-  onError: (msg: string) => void;
+  onError: (message: string) => void;
 };
 
 export function useRoundtableOrchestrator() {
@@ -74,280 +72,80 @@ export function useRoundtableOrchestrator() {
     setActiveTurn(null);
   }, []);
 
-  const runRound = useCallback(async (state: RoundtableState, cbs: OrchestratorCallbacks) => {
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    const { signal } = controller;
+  const execute = useCallback(
+    async (state: RoundtableState, command: "continue" | "seal", callbacks: OrchestratorCallbacks) => {
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      const { signal } = controller;
+      let current = prepareStateForAdvance({ state, command });
 
-    setStreaming(true);
-    setError(null);
+      setStreaming(true);
+      setError(null);
+      callbacks.onStateChange(current);
+      saveRoundtableStateLocally(current);
+      await persistRoundtableState(current);
 
-    const initialCheckpoint =
-      state.runCheckpoint?.kind === "round" ? state.runCheckpoint : createRoundCheckpoint("moderator_open");
-    let s = markStateRunning(state, initialCheckpoint);
-    let completed = false;
+      try {
+        let nextCommand = command;
+        for (;;) {
+          if (signal.aborted) return;
+          const turn = requestForPreparedState(current);
+          setCurrentStep(labelForTurn(turn));
+          setActiveTurn(activeTurnForRequest(turn));
 
-    try {
-      await publishProgress(s, cbs);
-
-      if (s.runCheckpoint?.nextStep === "moderator_open") {
-        setCurrentStep("主持开场");
-        setActiveTurn(buildModeratorActiveTurn("moderator_open"));
-        let modOpenText = "";
-        let dispatch: DispatchStep[] | null = null;
-
-        await consumeTurnStream(
-          s,
-          "moderator_open",
-          {},
-          {
-            onToken: (role, text, skillId) => cbs.onToken(role, text, skillId),
-            onTurnComplete: (_role, fullText) => {
-              modOpenText = fullText;
-            },
-            onDispatch: (steps) => {
-              dispatch = steps;
-            },
-            onMemory: () => {},
-            onSynthesis: () => {},
-            onError: (msg) => {
-              throw new Error(msg);
-            },
-          },
-          signal
-        );
-
-        if (signal.aborted) return;
-        cbs.onTurnComplete();
-
-        const steps = s.mode === "debate" && dispatch ? dispatch : defaultRoundSteps(s);
-        s = {
-          ...s,
-          transcript: [...s.transcript, { role: "moderator", content: modOpenText, ts: new Date().toISOString() }],
-          runCheckpoint: checkpointForStep(steps, 0),
-        };
-        await publishProgress(s, cbs);
-      }
-
-      let steps = s.runCheckpoint?.steps ?? defaultRoundSteps(s);
-      let stepIndex = s.runCheckpoint?.stepIndex ?? 0;
-
-      while (s.runCheckpoint?.nextStep === "participant" || s.runCheckpoint?.nextStep === "moderator_judge") {
-        if (signal.aborted) return;
-        steps = s.runCheckpoint.steps ?? steps;
-        stepIndex = s.runCheckpoint.stepIndex ?? stepIndex;
-        const ps = steps[stepIndex];
-        if (!ps) break;
-        const isDebate = s.mode === "debate";
-
-        if (isDebate && ps.action === "judge") {
-          setCurrentStep(formatDebateStepLabel(ps));
-          setActiveTurn(buildModeratorActiveTurn("moderator_judge", ps));
-          let judgeText = "";
-
-          await consumeTurnStream(
-            s,
-            "moderator_judge",
-            ps,
+          current = await consumeAdvanceStream(
+            current,
+            nextCommand,
             {
-              onToken: (role, text, skillId) => cbs.onToken(role, text, skillId),
-              onTurnComplete: (_role, fullText) => {
-                judgeText = fullText;
-              },
+              onToken: callbacks.onToken,
+              onTurnComplete: () => callbacks.onTurnComplete(),
               onDispatch: () => {},
               onMemory: () => {},
-              onSynthesis: () => {},
-              onError: (msg) => {
-                throw new Error(msg);
+              onSynthesis: () => callbacks.onTurnComplete(),
+              onError: (message) => {
+                throw new Error(message);
               },
             },
             signal
           );
+          callbacks.onStateChange(current);
 
-          if (signal.aborted) return;
-          cbs.onTurnComplete();
-
-          const nextIndex = stepIndex + 1;
-          s = {
-            ...s,
-            transcript: [...s.transcript, { role: "moderator", content: judgeText, ts: new Date().toISOString() }],
-            runCheckpoint: checkpointForStep(steps, nextIndex),
-          };
-          await publishProgress(s, cbs);
-          continue;
+          if (current.phase === "await_user" || current.phase === "done") {
+            callbacks.onRoundComplete();
+            return;
+          }
+          nextCommand = "continue";
         }
-
-        setCurrentStep(isDebate ? formatDebateStepLabel(ps) : ps.skillId);
-        setActiveTurn(buildParticipantActiveTurn(ps));
-        let spokeText = "";
-
-        await consumeTurnStream(
-          s,
-          "participant",
-          { ...ps, action: isDebateSpeakerAction(ps.action) ? ps.action : undefined },
-          {
-            onToken: (role, text, skillId) => cbs.onToken(role, text, skillId),
-            onTurnComplete: (_role, fullText) => {
-              spokeText = fullText;
-            },
-            onDispatch: () => {},
-            onMemory: () => {},
-            onSynthesis: () => {},
-            onError: (msg) => {
-              throw new Error(msg);
-            },
-          },
-          signal
-        );
-
-        if (signal.aborted) return;
-        cbs.onTurnComplete();
-
-        const nextIndex = stepIndex + 1;
-        s = {
-          ...s,
-          transcript: [
-            ...s.transcript,
-            { role: "speaker" as const, skillId: ps.skillId, content: spokeText, ts: new Date().toISOString() },
-          ],
-          runCheckpoint: checkpointForStep(steps, nextIndex),
-        };
-        await publishProgress(s, cbs);
+      } catch (caught) {
+        if (signal.aborted || isAbortError(caught)) return;
+        const message = caught instanceof Error ? caught.message : STREAM_INTERRUPTED_MESSAGE;
+        current = markStateInterrupted(current, message);
+        setError(message);
+        callbacks.onStateChange(current);
+        saveRoundtableStateLocally(current);
+        await persistRoundtableState(current);
+        callbacks.onError(message);
+      } finally {
+        if (controllerRef.current === controller) {
+          controllerRef.current = null;
+          setStreaming(false);
+          setCurrentStep(null);
+          setActiveTurn(null);
+        }
       }
+    },
+    []
+  );
 
-      if (signal.aborted) return;
-      if (s.runCheckpoint?.nextStep === "moderator_wrap") {
-        setCurrentStep("主持整理");
-        setActiveTurn(buildModeratorActiveTurn("moderator_wrap"));
-        let wrapText = "";
-        let memory = "";
-
-        await consumeTurnStream(
-          s,
-          "moderator_wrap",
-          {},
-          {
-            onToken: (role, text, skillId) => cbs.onToken(role, text, skillId),
-            onTurnComplete: (_role, fullText) => {
-              wrapText = fullText;
-            },
-            onDispatch: () => {},
-            onMemory: (text) => {
-              memory = text;
-            },
-            onSynthesis: () => {},
-            onError: (msg) => {
-              throw new Error(msg);
-            },
-          },
-          signal
-        );
-
-        if (signal.aborted) return;
-        cbs.onTurnComplete();
-
-        s = {
-          ...s,
-          round: s.round + 1,
-          phase: "await_user" as const,
-          error: undefined,
-          moderatorMemory: memory || s.moderatorMemory,
-          transcript: [...s.transcript, { role: "moderator", content: wrapText, ts: new Date().toISOString() }],
-          runCheckpoint: undefined,
-        };
-        await publishProgress(s, cbs);
-      }
-
-      completed = true;
-      cbs.onRoundComplete();
-    } catch (e) {
-      if (signal.aborted || isAbortError(e)) return;
-      const msg = e instanceof Error ? e.message : STREAM_INTERRUPTED_MESSAGE;
-      const interrupted = markStateInterrupted(s, msg);
-      s = interrupted;
-      setError(msg);
-      await publishProgress(interrupted, cbs);
-      cbs.onError(msg);
-    } finally {
-      if (controllerRef.current === controller) {
-        controllerRef.current = null;
-        setStreaming(false);
-        setCurrentStep(null);
-        setActiveTurn(null);
-      }
-      if (!completed && signal.aborted) {
-        void persistRoundtableState(s);
-      }
-    }
-  }, []);
-
-  const runSynthesis = useCallback(async (state: RoundtableState, cbs: OrchestratorCallbacks) => {
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    const { signal } = controller;
-
-    setStreaming(true);
-    setError(null);
-    setCurrentStep("整理结案");
-    setActiveTurn(buildModeratorActiveTurn("synthesis"));
-    let s = markStateRunning(
-      state,
-      state.runCheckpoint?.kind === "synthesis" ? state.runCheckpoint : createSynthesisCheckpoint()
-    );
-
-    try {
-      await publishProgress(s, cbs);
-      let synText = "";
-
-      await consumeTurnStream(
-        s,
-        "synthesis",
-        {},
-        {
-          onToken: (role, text, skillId) => cbs.onToken(role, text, skillId),
-          onTurnComplete: () => {},
-          onDispatch: () => {},
-          onMemory: () => {},
-          onSynthesis: (text) => {
-            synText = text;
-          },
-          onError: (msg) => {
-            throw new Error(msg);
-          },
-        },
-        signal
-      );
-
-      if (signal.aborted) return;
-      cbs.onTurnComplete();
-
-      s = { ...s, phase: "done" as const, error: undefined, synthesis: synText, runCheckpoint: undefined };
-      await publishProgress(s, cbs);
-
-      cbs.onRoundComplete();
-    } catch (e) {
-      if (signal.aborted || isAbortError(e)) return;
-      const msg = e instanceof Error ? e.message : STREAM_INTERRUPTED_MESSAGE;
-      const interrupted = markStateInterrupted(s, msg);
-      s = interrupted;
-      setError(msg);
-      await publishProgress(interrupted, cbs);
-      cbs.onError(msg);
-    } finally {
-      if (controllerRef.current === controller) {
-        controllerRef.current = null;
-        setStreaming(false);
-        setCurrentStep(null);
-        setActiveTurn(null);
-      }
-      if (signal.aborted) {
-        void persistRoundtableState(s);
-      }
-    }
-  }, []);
-
+  const runRound = useCallback(
+    (state: RoundtableState, callbacks: OrchestratorCallbacks) => execute(state, "continue", callbacks),
+    [execute]
+  );
+  const runSynthesis = useCallback(
+    (state: RoundtableState, callbacks: OrchestratorCallbacks) => execute(state, "seal", callbacks),
+    [execute]
+  );
   const clearError = useCallback(() => setError(null), []);
 
   return { streaming, currentStep, activeTurn, error, clearError, runRound, runSynthesis, cancelStream };

@@ -8,10 +8,13 @@ export async function persistRoundtableState(state: RoundtableState, ctx: Server
   const { supabase } = ctx;
 
   const messages = state.transcript.map((t, position_idx) => ({
+    message_id: t.id ?? null,
     role: t.role,
     skill_id: t.skillId ?? null,
     content: t.content,
     content_hash: t.contentHashSnapshot ?? null,
+    round_no: t.round ?? null,
+    turn_step: t.step ?? null,
     position_idx,
   }));
 

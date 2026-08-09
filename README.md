@@ -17,6 +17,8 @@
 - 席上插话：`await_user` 阶段可追加用户发言，再续下一轮
 - 旧席与分享：支持恢复会话、生成快照链接、按分享复刻重开
 - BYOK：凭据加密存储，平台不代管明文 API Key
+- Durable turn：服务端一次推进一个步骤，使用版本与幂等键保存完整发言
+- AI 工作台：Vercel AI SDK + AI Elements + shadcn/ui，提供时间线、席势图、检查点与结构化结案
 
 ## Skill 来源
 

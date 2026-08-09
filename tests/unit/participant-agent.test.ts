@@ -1,73 +1,49 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const createReactAgent = vi.hoisted(() => vi.fn());
-const createSkillTools = vi.hoisted(() => vi.fn(() => []));
-const toLangChainModel = vi.hoisted(() => vi.fn(() => ({ tag: "model" })));
+const agentStream = vi.hoisted(() => vi.fn());
+const agentConstructor = vi.hoisted(() => vi.fn());
+const stepCountIs = vi.hoisted(() => vi.fn((count: number) => ({ count })));
+const createSkillTools = vi.hoisted(() => vi.fn(() => ({ file_read: {}, list_files: {} })));
+const createLanguageModel = vi.hoisted(() => vi.fn(() => ({ modelId: "test-model" })));
 
-vi.mock("@langchain/langgraph/prebuilt", () => ({
-  createReactAgent,
-}));
+vi.mock("ai", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("ai")>();
+  return {
+    ...actual,
+    stepCountIs,
+    ToolLoopAgent: class ToolLoopAgent {
+      constructor(options: unknown) {
+        agentConstructor(options);
+      }
 
-vi.mock("@langchain/core/messages", () => ({
-  AIMessage: class AIMessage {
-    content: unknown;
-    tool_calls: unknown[];
+      stream(options: unknown) {
+        return agentStream(options);
+      }
+    },
+  };
+});
 
-    constructor(content: unknown, toolCalls: unknown[] = []) {
-      this.content = content;
-      this.tool_calls = toolCalls;
-    }
-
-    getType() {
-      return "ai";
-    }
-  },
-  AIMessageChunk: class AIMessageChunk {
-    content: unknown;
-    tool_call_chunks: unknown[];
-
-    constructor(content: unknown, toolCallChunks: unknown[] = []) {
-      this.content = content;
-      this.tool_call_chunks = toolCallChunks;
-    }
-
-    getType() {
-      return "ai";
-    }
-  },
-  ToolMessage: class ToolMessage {
-    content: unknown;
-    tool_call_id: string;
-
-    constructor({ content, tool_call_id }: { content: unknown; tool_call_id: string }) {
-      this.content = content;
-      this.tool_call_id = tool_call_id;
-    }
-
-    getType() {
-      return "tool";
-    }
-  },
-}));
-
-vi.mock("@/lib/llm/to-langchain-model", () => ({
-  toLangChainModel,
-}));
-
-vi.mock("@/lib/orchestrator/agents/skill-tools", () => ({
-  createSkillTools,
-}));
+vi.mock("@/lib/llm/create-language-model", () => ({ createLanguageModel }));
+vi.mock("@/lib/orchestrator/agents/skill-tools", () => ({ createSkillTools }));
 
 import { streamDebateParticipantTurn, streamParticipantTurn } from "@/lib/orchestrator/agents/participant-agent";
 
 async function drain(gen: AsyncGenerator<unknown, unknown>) {
-  const out: unknown[] = [];
-  let n = await gen.next();
-  while (!n.done) {
-    out.push(n.value);
-    n = await gen.next();
+  const events: unknown[] = [];
+  let next = await gen.next();
+  while (!next.done) {
+    events.push(next.value);
+    next = await gen.next();
   }
-  return { events: out, final: n.value };
+  return events;
+}
+
+function textStream(...chunks: string[]) {
+  return {
+    textStream: (async function* () {
+      for (const chunk of chunks) yield chunk;
+    })(),
+  };
 }
 
 describe("participant-agent", () => {
@@ -86,145 +62,43 @@ describe("participant-agent", () => {
     vi.clearAllMocks();
   });
 
-  it("streams visible assistant text and forwards the abort signal", async () => {
-    const { AIMessageChunk } = await import("@langchain/core/messages");
-    const stream = vi.fn().mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield [Object.assign(new AIMessageChunk("hidden"), { tool_call_chunks: [{}] })];
-        yield [new AIMessageChunk("你")];
-        yield [new AIMessageChunk("好")];
-      },
-    });
-    createReactAgent.mockReturnValue({ stream });
-
+  it("streams visible SDK text and forwards the abort signal", async () => {
+    agentStream.mockResolvedValue(textStream("你", "好"));
     const signal = new AbortController().signal;
-    const { events } = await drain(streamParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话", signal));
 
-    expect(toLangChainModel).toHaveBeenCalledWith(runtime, "gpt");
-    expect(createSkillTools).toHaveBeenCalled();
-    expect(createReactAgent).toHaveBeenCalledWith(
+    const events = await drain(streamParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话", signal));
+
+    expect(createLanguageModel).toHaveBeenCalledWith(runtime, "gpt");
+    expect(createSkillTools).toHaveBeenCalledWith(expect.stringMatching(/skills[\\/]+paul-graham-perspective$/));
+    expect(agentConstructor).toHaveBeenCalledWith(
       expect.objectContaining({
-        stateModifier: expect.stringContaining("你必须先调用 `file_read` 读取 `SKILL.md`"),
+        instructions: expect.stringContaining("先静默读取 SKILL.md"),
+        stopWhen: { count: 12 },
       })
     );
-    expect(stream).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ signal }));
-    expect(events.filter((e) => (e as { type?: string }).type === "token")).toHaveLength(2);
-    expect(events[events.length - 1]).toEqual({
-      type: "turn_complete",
-      role: "speaker",
-      skillId: "sk1",
-      fullText: "你好",
-    });
-  });
-
-  it("extracts visible text from structured content blocks", async () => {
-    const { AIMessageChunk } = await import("@langchain/core/messages");
-    const stream = vi.fn().mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield [
-          new AIMessageChunk([
-            { type: "text", text: "其" },
-            { type: "tool_use", text: "hidden" },
-            { type: "text", text: "实" },
-          ]),
-        ];
-        yield [
-          Object.assign(new AIMessageChunk(""), {
-            content: { type: "content_block", content: [{ type: "text", text: "不空" }] },
-          }),
-        ];
-      },
-    });
-    createReactAgent.mockReturnValue({ stream });
-
-    const { events } = await drain(streamParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话"));
-
-    expect(events.filter((e) => (e as { type?: string }).type === "token")).toEqual([
-      { type: "token", role: "speaker", skillId: "sk1", text: "其实" },
-      { type: "token", role: "speaker", skillId: "sk1", text: "不空" },
+    expect(agentStream).toHaveBeenCalledWith(expect.objectContaining({ abortSignal: signal }));
+    expect(events).toEqual([
+      { type: "token", role: "speaker", skillId: "sk1", text: "你" },
+      { type: "token", role: "speaker", skillId: "sk1", text: "好" },
+      { type: "turn_complete", role: "speaker", skillId: "sk1", fullText: "你好" },
     ]);
-    expect(events[events.length - 1]).toEqual({
-      type: "turn_complete",
-      role: "speaker",
-      skillId: "sk1",
-      fullText: "其实不空",
-    });
   });
 
-  it("falls back to additional_kwargs content when chunk content is empty", async () => {
-    const { AIMessageChunk } = await import("@langchain/core/messages");
-    const stream = vi.fn().mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield [
-          Object.assign(new AIMessageChunk(""), {
-            additional_kwargs: { reasoning_content: "先想想", content: "再落笔" },
-          }),
-        ];
-        yield [Object.assign(new AIMessageChunk(""), { additional_kwargs: { output_text: "。" } })];
-      },
-    });
-    createReactAgent.mockReturnValue({ stream });
-
-    const { events } = await drain(streamParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话"));
-
-    expect(events.filter((e) => (e as { type?: string }).type === "token")).toEqual([
-      { type: "token", role: "speaker", skillId: "sk1", text: "再落笔" },
-      { type: "token", role: "speaker", skillId: "sk1", text: "。" },
-    ]);
-    expect(events[events.length - 1]).toEqual({
-      type: "turn_complete",
-      role: "speaker",
-      skillId: "sk1",
-      fullText: "再落笔。",
-    });
-  });
-
-  it("extracts output_text blocks and response metadata fallbacks", async () => {
-    const { AIMessageChunk, AIMessage } = await import("@langchain/core/messages");
-    const stream = vi.fn().mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield [new AIMessageChunk([{ type: "output_text", text: "堂上" }])];
-        yield [Object.assign(new AIMessage(""), { response_metadata: { output: [{ type: "text", value: "见字" }] } })];
-      },
-    });
-    createReactAgent.mockReturnValue({ stream });
-
-    const { events } = await drain(streamParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话"));
-
-    expect(events.filter((e) => (e as { type?: string }).type === "token")).toEqual([
-      { type: "token", role: "speaker", skillId: "sk1", text: "堂上" },
-      { type: "token", role: "speaker", skillId: "sk1", text: "见字" },
-    ]);
-    expect(events[events.length - 1]).toEqual({
-      type: "turn_complete",
-      role: "speaker",
-      skillId: "sk1",
-      fullText: "堂上见字",
-    });
-  });
-
-  it("accepts skills-superman paths and captures final AIMessage text after tool calls", async () => {
-    const { AIMessage, ToolMessage } = await import("@langchain/core/messages");
+  it("accepts the checked-in skills-superman source root", async () => {
     const supermanSkill = {
       ...skill,
       skillId: "sk2",
       dirPath: "skills-superman/skills/camus-perspective",
       entryPath: "skills-superman/skills/camus-perspective/SKILL.md",
     };
-    const stream = vi.fn().mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield [new ToolMessage({ content: "SKILL.md contents", tool_call_id: "tool-1" })];
-        yield [new AIMessage("荒诞并不取消行动。")];
-      },
-    });
-    createReactAgent.mockReturnValue({ stream });
+    agentStream.mockResolvedValue(textStream("荒诞并不取消行动。"));
 
-    const { events } = await drain(streamParticipantTurn(runtime, "gpt", supermanSkill, "记录", "加缪", "无新增插话"));
+    const events = await drain(streamParticipantTurn(runtime, "gpt", supermanSkill, "记录", "加缪", "无新增插话"));
 
     expect(createSkillTools).toHaveBeenCalledWith(
       expect.stringMatching(/skills-superman[\\/]+skills[\\/]+camus-perspective$/)
     );
-    expect(events[events.length - 1]).toEqual({
+    expect(events.at(-1)).toEqual({
       type: "turn_complete",
       role: "speaker",
       skillId: "sk2",
@@ -232,10 +106,18 @@ describe("participant-agent", () => {
     });
   });
 
+  it("builds a debate prompt for attack turns", async () => {
+    agentStream.mockResolvedValue(textStream("我质疑这个前提。"));
+
+    await drain(
+      streamDebateParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话", "attack", "乙", "驳其前提")
+    );
+
+    expect(agentStream).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringMatching(/乙|驳其前提/) }));
+  });
+
   it("throws a skill-scoped error on non-abort failures", async () => {
-    createReactAgent.mockReturnValue({
-      stream: vi.fn().mockRejectedValue(new Error("boom")),
-    });
+    agentStream.mockRejectedValue(new Error("boom"));
 
     await expect(
       drain(streamDebateParticipantTurn(runtime, "gpt", skill, "记录", "甲", "无新增插话", "attack", "乙", "驳其前提"))

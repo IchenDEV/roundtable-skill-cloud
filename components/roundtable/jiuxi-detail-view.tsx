@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useMemo, useState } from "react";
 import { ShareLinkControls } from "@/components/roundtable/share-link-controls";
-import { SynthesisDialog } from "@/components/roundtable/synthesis-dialog";
+import { RoundtableSynthesisArtifact } from "@/components/roundtable/roundtable-synthesis-artifact";
 import { Timeline } from "@/components/roundtable/timeline";
 import { buildRoundtableMarkdown, triggerMarkdownDownload } from "@/lib/roundtable/export-markdown";
 import { getSkillDisplay } from "@/lib/skills/skill-display";
@@ -119,11 +119,12 @@ export function JiuxiDetailView({ state, skills }: { state: RoundtableState; ski
         liveTokens={null}
         round={state.round}
         maxRounds={state.maxRounds}
+        mode={state.mode}
       />
 
       {state.synthesis ? (
         <div className="mt-8">
-          <SynthesisDialog content={state.synthesis} />
+          <RoundtableSynthesisArtifact topic={state.topic} content={state.synthesis} />
         </div>
       ) : null}
     </>

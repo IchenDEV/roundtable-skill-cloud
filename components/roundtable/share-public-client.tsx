@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { Timeline } from "@/components/roundtable/timeline";
-import { SynthesisDialog } from "@/components/roundtable/synthesis-dialog";
+import { RoundtableSynthesisArtifact } from "@/components/roundtable/roundtable-synthesis-artifact";
 import type { SharePayload } from "@/lib/spec/share-payload";
 import { buildRoundtableMarkdown, triggerMarkdownDownload } from "@/lib/roundtable/export-markdown";
 import { phaseInWords } from "@/lib/roundtable/phase-label";
@@ -107,11 +107,12 @@ export function SharePublicClient({ token, payload }: { token: string; payload: 
         liveTokens={null}
         round={state.round}
         maxRounds={state.maxRounds}
+        mode={state.mode}
       />
 
       {state.synthesis ? (
         <div className="mt-8">
-          <SynthesisDialog content={state.synthesis} />
+          <RoundtableSynthesisArtifact topic={state.topic} content={state.synthesis} />
         </div>
       ) : null}
     </>

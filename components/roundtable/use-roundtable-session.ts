@@ -110,12 +110,17 @@ export function useRoundtableSession({
   useEffect(() => {
     if (hydratedLocalSnapshotRef.current) return;
     if (resumeSessionId?.trim() || fromShareToken?.trim() || initialTopic?.trim() || initialSkillIds?.length) return;
-    hydratedLocalSnapshotRef.current = true;
     const snapshot = loadRoundtableLocalSnapshot();
-    if (!snapshot || (!snapshot.runCheckpoint && snapshot.transcript.length === 0 && snapshot.phase === "done")) return;
+    if (!snapshot || (!snapshot.runCheckpoint && snapshot.transcript.length === 0 && snapshot.phase === "done")) {
+      hydratedLocalSnapshotRef.current = true;
+      return;
+    }
     let cancelled = false;
     queueMicrotask(() => {
-      if (!cancelled) hydrateImportedState(normalizeRoundtableState(snapshot, "resume"));
+      if (!cancelled) {
+        hydratedLocalSnapshotRef.current = true;
+        hydrateImportedState(normalizeRoundtableState(snapshot, "resume"));
+      }
     });
     return () => {
       cancelled = true;
@@ -221,23 +226,35 @@ export function useRoundtableSession({
     void runSynthesis(s, buildCallbacks());
   }, [applyModePolicy, buildCallbacks, clearBuffer, runSynthesis, state]);
 
-  const submitVoiceAndContinue = useCallback(() => {
-    const text = userDraft.trim();
-    if (!state || state.phase !== "await_user" || streaming) return;
-    let next = state;
-    if (text) {
-      next = {
-        ...state,
-        transcript: [...state.transcript, { role: "user" as const, content: text, ts: new Date().toISOString() }],
-      };
-      setState(applyModePolicy(next));
-      setUserDraft("");
-    }
-    const s = applyModePolicy({ ...next, phase: "running", userCommand: undefined });
-    setState(s);
-    clearBuffer();
-    void runRound(s, buildCallbacks());
-  }, [applyModePolicy, buildCallbacks, clearBuffer, runRound, state, streaming, userDraft]);
+  const submitVoiceAndContinue = useCallback(
+    (draft?: string) => {
+      const text = (draft ?? userDraft).trim();
+      if (!state || state.phase !== "await_user" || streaming) return;
+      let next = state;
+      if (text) {
+        next = {
+          ...state,
+          transcript: [
+            ...state.transcript,
+            {
+              id: crypto.randomUUID(),
+              role: "user" as const,
+              content: text,
+              round: state.round,
+              ts: new Date().toISOString(),
+            },
+          ],
+        };
+        setState(applyModePolicy(next));
+        setUserDraft("");
+      }
+      const s = applyModePolicy({ ...next, phase: "running", userCommand: undefined });
+      setState(s);
+      clearBuffer();
+      void runRound(s, buildCallbacks());
+    },
+    [applyModePolicy, buildCallbacks, clearBuffer, runRound, state, streaming, userDraft]
+  );
 
   const exportMd = useMemo(
     () => (state ? buildRoundtableMarkdown(state, (id) => (id ? getSkillDisplay(id).label : "列席")) : ""),
@@ -248,6 +265,7 @@ export function useRoundtableSession({
   return {
     activeTurn,
     canStartRoundtable,
+    cancelStream,
     clearError: clearSessionError,
     continueRound,
     currentStep,

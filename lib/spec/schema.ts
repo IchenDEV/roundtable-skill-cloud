@@ -15,11 +15,24 @@ import {
 
 export const byokProviderSchema = z.enum(BYOK_PROVIDERS);
 
+export const turnStepSchema = z.enum([
+  "moderator_open",
+  "participant",
+  "moderator_judge",
+  "moderator_wrap",
+  "synthesis",
+]);
+
+export type TurnStep = z.infer<typeof turnStepSchema>;
+
 export const transcriptEntrySchema = z.object({
+  id: z.string().uuid().optional(),
   role: z.enum(["moderator", "speaker", "system", "user"]),
   skillId: z.string().max(MAX_SKILL_ID_LENGTH).optional(),
   content: z.string().max(MAX_TRANSCRIPT_ENTRY_CHARS),
   contentHashSnapshot: z.string().max(MAX_CONTENT_HASH_SNAPSHOT_CHARS).optional(),
+  round: z.number().int().nonnegative().max(MAX_ROUND_ROUNDS).optional(),
+  step: turnStepSchema.optional(),
   ts: z.string().max(64),
 });
 
@@ -33,16 +46,6 @@ export const debateActionSchema = z.enum(["attack", "defend", "judge"]);
 
 export type DebateAction = z.infer<typeof debateActionSchema>;
 
-export const turnStepSchema = z.enum([
-  "moderator_open",
-  "participant",
-  "moderator_judge",
-  "moderator_wrap",
-  "synthesis",
-]);
-
-export type TurnStep = z.infer<typeof turnStepSchema>;
-
 export const dispatchStepSchema = z.object({
   action: debateActionSchema.optional(),
   skillId: z.string().max(MAX_SKILL_ID_LENGTH),
@@ -55,6 +58,7 @@ export type DispatchStep = z.infer<typeof dispatchStepSchema>;
 export const roundtableRunCheckpointSchema = z.object({
   kind: z.enum(["round", "synthesis"]),
   nextStep: turnStepSchema,
+  idempotencyKey: z.string().uuid().optional(),
   steps: z.array(dispatchStepSchema).max(64).optional(),
   stepIndex: z.number().int().nonnegative().max(200).optional(),
   message: z.string().max(MAX_ERROR_STRING_CHARS).optional(),
@@ -66,6 +70,7 @@ export type RoundtableRunCheckpoint = z.infer<typeof roundtableRunCheckpointSche
 export const roundtableStateSchema = z
   .object({
     sessionId: z.string().uuid().optional(),
+    version: z.number().int().nonnegative().optional(),
     mode: roundtableModeSchema.default("discussion"),
     topic: z.string().min(1).max(MAX_TOPIC_LENGTH),
     round: z.number().int().nonnegative(),
@@ -126,6 +131,13 @@ export const turnRequestSchema = z.object({
 
 export type TurnRequest = z.infer<typeof turnRequestSchema>;
 
+export const advanceTurnRequestSchema = z.object({
+  state: roundtableStateSchema,
+  command: z.enum(["continue", "seal"]).default("continue"),
+});
+
+export type AdvanceTurnRequest = z.infer<typeof advanceTurnRequestSchema>;
+
 export const turnResponseEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("token"),
@@ -145,6 +157,7 @@ export const turnResponseEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("memory"), text: z.string() }),
   z.object({ type: z.literal("synthesis_complete"), text: z.string() }),
+  z.object({ type: z.literal("state_complete"), state: roundtableStateSchema }),
   z.object({ type: z.literal("error"), message: z.string() }),
   z.object({ type: z.literal("done") }),
 ]);

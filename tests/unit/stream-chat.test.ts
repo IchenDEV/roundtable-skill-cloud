@@ -1,177 +1,99 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const openAiCreate = vi.fn();
-const anthropicStream = vi.fn();
-const anthropicCreate = vi.fn();
+const streamText = vi.hoisted(() => vi.fn());
+const generateText = vi.hoisted(() => vi.fn());
+const createLanguageModel = vi.hoisted(() => vi.fn(() => ({ modelId: "test-model" })));
+const jsonSchema = vi.hoisted(() => vi.fn((schema: unknown) => schema));
+const objectOutput = vi.hoisted(() => vi.fn((options: unknown) => options));
 
-vi.mock("openai", () => ({
-  default: class OpenAI {
-    chat = {
-      completions: {
-        create: openAiCreate,
-      },
-    };
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- SDK 构造桩
-    constructor(_opts: unknown) {}
-  },
+vi.mock("ai", () => ({
+  streamText,
+  generateText,
+  jsonSchema,
+  Output: { object: objectOutput },
 }));
 
-vi.mock("@anthropic-ai/sdk", () => ({
-  default: class Anthropic {
-    messages = {
-      stream: anthropicStream,
-      create: anthropicCreate,
-    };
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- SDK 构造桩
-    constructor(_opts: unknown) {}
-  },
-}));
+vi.mock("@/lib/llm/create-language-model", () => ({ createLanguageModel }));
 
 import { chatComplete, chatToolCall, streamChat } from "@/lib/llm/stream-chat";
 
+const runtime = {
+  kind: "openai_compat" as const,
+  apiKey: "k",
+  baseURL: "https://example.test/v1",
+  provider: "openai" as const,
+};
+
 beforeEach(() => {
-  openAiCreate.mockReset();
-  anthropicStream.mockReset();
-  anthropicCreate.mockReset();
+  vi.clearAllMocks();
 });
 
 describe("streamChat", () => {
-  it("streams openai_compat deltas", async () => {
-    openAiCreate.mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield { choices: [{ delta: { content: "h" } }] };
-        yield { choices: [{ delta: { content: "i" } }] };
-      },
+  it("streams SDK text and separates system instructions from model messages", async () => {
+    streamText.mockReturnValue({
+      textStream: (async function* () {
+        yield "你";
+        yield "好";
+      })(),
     });
-    const runtime = { kind: "openai_compat" as const, apiKey: "k", baseURL: "http://x", provider: "openai" as const };
-    const chunks: string[] = [];
-    const signal = new AbortController().signal;
-    for await (const t of streamChat(runtime, "m", [{ role: "user", content: "u" }], signal)) {
-      chunks.push(t);
-    }
-    expect(chunks.join("")).toBe("hi");
-    expect(openAiCreate).toHaveBeenCalledWith(expect.objectContaining({ signal }));
-  });
 
-  it("streams anthropic text deltas", async () => {
-    anthropicStream.mockResolvedValue({
-      async *[Symbol.asyncIterator]() {
-        yield { type: "content_block_delta", delta: { type: "text_delta", text: "a" } };
-      },
-    });
-    const runtime = { kind: "anthropic" as const, apiKey: "k", provider: "anthropic" as const };
-    const chunks: string[] = [];
     const signal = new AbortController().signal;
-    for await (const t of streamChat(
+    const chunks: string[] = [];
+    for await (const chunk of streamChat(
       runtime,
-      "m",
+      "gpt-test",
       [
-        { role: "system", content: "sys" },
-        { role: "user", content: "u" },
+        { role: "system", content: "守住本席边界" },
+        { role: "user", content: "请发言" },
       ],
       signal
     )) {
-      chunks.push(t);
+      chunks.push(chunk);
     }
-    expect(chunks.join("")).toBe("a");
-    expect(anthropicStream).toHaveBeenCalledWith(expect.objectContaining({ signal }));
+
+    expect(chunks.join("")).toBe("你好");
+    expect(createLanguageModel).toHaveBeenCalledWith(runtime, "gpt-test");
+    expect(streamText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instructions: "守住本席边界",
+        messages: [{ role: "user", content: "请发言" }],
+        abortSignal: signal,
+      })
+    );
   });
 });
 
 describe("chatComplete", () => {
-  it("returns openai message content", async () => {
-    openAiCreate.mockResolvedValue({
-      choices: [{ message: { content: "full" } }],
-    });
-    const runtime = { kind: "openai_compat" as const, apiKey: "k", baseURL: "http://x", provider: "openai" as const };
-    const signal = new AbortController().signal;
-    const text = await chatComplete(runtime, "m", [{ role: "user", content: "u" }], signal);
-    expect(text).toBe("full");
-    expect(openAiCreate).toHaveBeenCalledWith(expect.objectContaining({ signal }));
-  });
+  it("returns the completed SDK text", async () => {
+    generateText.mockResolvedValue({ text: "结论", output: undefined });
 
-  it("returns anthropic text block", async () => {
-    anthropicCreate.mockResolvedValue({
-      content: [{ type: "text", text: "ant" }],
-    });
-    const runtime = { kind: "anthropic" as const, apiKey: "k", provider: "anthropic" as const };
-    const signal = new AbortController().signal;
-    const text = await chatComplete(runtime, "m", [{ role: "user", content: "u" }], signal);
-    expect(text).toBe("ant");
-    expect(anthropicCreate).toHaveBeenCalledWith(expect.objectContaining({ signal }));
+    await expect(chatComplete(runtime, "gpt-test", [{ role: "user", content: "请结案" }])).resolves.toBe("结论");
   });
 });
 
 describe("chatToolCall", () => {
-  const schema = {
-    type: "object" as const,
-    properties: {
-      recommendedSkillIds: {
-        type: "array",
-        items: { type: "string" },
-      },
-    },
-    required: ["recommendedSkillIds"],
-    additionalProperties: false,
-  };
-
-  it("returns parsed openai tool input", async () => {
-    openAiCreate.mockResolvedValue({
-      choices: [
-        {
-          message: {
-            content: "",
-            tool_calls: [
-              {
-                type: "function",
-                function: {
-                  name: "recommend_skill_ids",
-                  arguments: '{"recommendedSkillIds":["sun-wu-perspective"]}',
-                },
-              },
-            ],
-          },
-        },
-      ],
+  it("returns structured output through Output.object", async () => {
+    const inputSchema = {
+      type: "object" as const,
+      properties: { recommendedSkillIds: { type: "array", items: { type: "string" } } },
+      required: ["recommendedSkillIds"],
+      additionalProperties: false,
+    };
+    generateText.mockResolvedValue({
+      output: { recommendedSkillIds: ["plato-perspective"] },
+      text: "已选好。 ",
     });
 
-    const runtime = { kind: "openai_compat" as const, apiKey: "k", baseURL: "http://x", provider: "openai" as const };
-    const result = await chatToolCall(
-      runtime,
-      "m",
-      [{ role: "user", content: "u" }],
-      "recommend_skill_ids",
-      schema,
-      "挑人"
-    );
-
-    expect(result).toEqual({
-      input: { recommendedSkillIds: ["sun-wu-perspective"] },
-      text: "",
-    });
-  });
-
-  it("returns anthropic tool input and text", async () => {
-    anthropicCreate.mockResolvedValue({
-      content: [
-        { type: "text", text: "已选好。" },
-        { type: "tool_use", name: "recommend_skill_ids", input: { recommendedSkillIds: ["plato-perspective"] } },
-      ],
-    });
-
-    const runtime = { kind: "anthropic" as const, apiKey: "k", provider: "anthropic" as const };
-    const result = await chatToolCall(
-      runtime,
-      "m",
-      [{ role: "user", content: "u" }],
-      "recommend_skill_ids",
-      schema,
-      "挑人"
-    );
-
-    expect(result).toEqual({
+    await expect(
+      chatToolCall(runtime, "gpt-test", [{ role: "user", content: "挑人" }], "recommend_skill_ids", inputSchema, "挑人")
+    ).resolves.toEqual({
       input: { recommendedSkillIds: ["plato-perspective"] },
       text: "已选好。",
     });
+
+    expect(jsonSchema).toHaveBeenCalledWith(inputSchema);
+    expect(objectOutput).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "recommend_skill_ids", description: "挑人" })
+    );
   });
 });

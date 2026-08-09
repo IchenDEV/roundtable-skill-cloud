@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { consumeTurnStream, persistRoundtableState } from "@/lib/orchestrator/client/consume-turn-stream";
+import { consumeAdvanceStream, persistRoundtableState } from "@/lib/orchestrator/client/consume-turn-stream";
 import type { RoundtableState } from "@/lib/spec/schema";
 
 function createSseResponse(blocks: string[]) {
@@ -28,6 +28,14 @@ describe("consume-turn-stream", () => {
     transcript: [],
     moderatorMemory: "",
   };
+  const handlers = {
+    onToken: vi.fn(),
+    onTurnComplete: vi.fn(),
+    onDispatch: vi.fn(),
+    onMemory: vi.fn(),
+    onSynthesis: vi.fn(),
+    onError: vi.fn(),
+  };
 
   beforeEach(() => {
     vi.stubGlobal("fetch", fetchMock);
@@ -38,172 +46,41 @@ describe("consume-turn-stream", () => {
     vi.clearAllMocks();
   });
 
-  it("dispatches streamed turn events to handlers", async () => {
+  it("returns the server-committed state and dispatches streaming tokens", async () => {
+    const completed = { ...state, version: 1, phase: "await_user" as const, round: 1 };
     fetchMock.mockResolvedValue(
       createSseResponse([
-        'data: {"type":"token","role":"moderator","text":"甲"}\n\n',
-        'data: {"type":"dispatch","steps":[{"action":"attack","skillId":"skill-a","directive":"追问"}]}\n\n',
-        'data: {"type":"turn_complete","role":"moderator","fullText":"甲乙"}\n\n',
+        'data: {"type":"token","role":"moderator","text":"收"}\n\n',
+        `data: ${JSON.stringify({ type: "state_complete", state: completed })}\n\n`,
         'data: {"type":"done"}\n\n',
       ])
     );
 
-    const handlers = {
-      onToken: vi.fn(),
-      onTurnComplete: vi.fn(),
-      onDispatch: vi.fn(),
-      onMemory: vi.fn(),
-      onSynthesis: vi.fn(),
-      onError: vi.fn(),
-    };
-
-    await consumeTurnStream(state, "moderator_open", {}, handlers, new AbortController().signal);
-
-    expect(handlers.onToken).toHaveBeenCalledWith("moderator", "甲", undefined);
-    expect(handlers.onDispatch).toHaveBeenCalledWith([{ action: "attack", skillId: "skill-a", directive: "追问" }]);
-    expect(handlers.onTurnComplete).toHaveBeenCalledWith("moderator", "甲乙", undefined);
+    await expect(consumeAdvanceStream(state, "continue", handlers, new AbortController().signal)).resolves.toEqual(
+      completed
+    );
+    expect(handlers.onToken).toHaveBeenCalledWith("moderator", "收", undefined);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/roundtable/turn",
+      expect.objectContaining({ body: JSON.stringify({ state, command: "continue" }) })
+    );
   });
 
-  it("accepts moderator judge turn events", async () => {
-    fetchMock.mockResolvedValue(
-      createSseResponse([
-        'data: {"type":"token","role":"moderator","text":"别躲"}\n\n',
-        'data: {"type":"turn_complete","role":"moderator","fullText":"别躲，正面答。"}\n\n',
-        'data: {"type":"done"}\n\n',
-      ])
-    );
-
-    const handlers = {
-      onToken: vi.fn(),
-      onTurnComplete: vi.fn(),
-      onDispatch: vi.fn(),
-      onMemory: vi.fn(),
-      onSynthesis: vi.fn(),
-      onError: vi.fn(),
-    };
-
-    await consumeTurnStream(
-      state,
-      "moderator_judge",
-      { action: "judge", skillId: "skill-a", target: "skill-b", directive: "继续打定义" },
-      handlers,
-      new AbortController().signal
-    );
-
-    expect(handlers.onToken).toHaveBeenCalledWith("moderator", "别躲", undefined);
-    expect(handlers.onTurnComplete).toHaveBeenCalledWith("moderator", "别躲，正面答。", undefined);
-  });
-
-  it("accepts wrap memory events on moderator_wrap", async () => {
-    fetchMock.mockResolvedValue(
-      createSseResponse([
-        'data: {"type":"turn_complete","role":"moderator","fullText":"归纳"}\n\n',
-        'data: {"type":"memory","text":"手记"}\n\n',
-        'data: {"type":"done"}\n\n',
-      ])
-    );
-
-    const handlers = {
-      onToken: vi.fn(),
-      onTurnComplete: vi.fn(),
-      onDispatch: vi.fn(),
-      onMemory: vi.fn(),
-      onSynthesis: vi.fn(),
-      onError: vi.fn(),
-    };
-
-    await consumeTurnStream(state, "moderator_wrap", {}, handlers, new AbortController().signal);
-
-    expect(handlers.onTurnComplete).toHaveBeenCalledWith("moderator", "归纳", undefined);
-    expect(handlers.onMemory).toHaveBeenCalledWith("手记");
-  });
-
-  it("keeps a completed turn when the final done event is missing", async () => {
-    fetchMock.mockResolvedValue(
-      createSseResponse([
-        'data: {"type":"turn_complete","role":"speaker","skillId":"skill-a","fullText":"完整发言"}\n\n',
-      ])
-    );
-
-    const handlers = {
-      onToken: vi.fn(),
-      onTurnComplete: vi.fn(),
-      onDispatch: vi.fn(),
-      onMemory: vi.fn(),
-      onSynthesis: vi.fn(),
-      onError: vi.fn(),
-    };
-
-    await consumeTurnStream(state, "participant", { skillId: "skill-a" }, handlers, new AbortController().signal);
-
-    expect(handlers.onTurnComplete).toHaveBeenCalledWith("speaker", "完整发言", "skill-a");
-  });
-
-  it("extracts server errors from non-ok responses", async () => {
+  it("extracts product errors from non-ok responses", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "服务忙" }), { status: 503 }));
-    await expect(
-      consumeTurnStream(
-        state,
-        "participant",
-        {},
-        {
-          onToken: vi.fn(),
-          onTurnComplete: vi.fn(),
-          onDispatch: vi.fn(),
-          onMemory: vi.fn(),
-          onSynthesis: vi.fn(),
-          onError: vi.fn(),
-        },
-        new AbortController().signal
-      )
-    ).rejects.toThrow("服务忙");
-  });
-
-  it("fails when the stream closes before a terminal event", async () => {
-    fetchMock.mockResolvedValue(createSseResponse(['data: {"type":"token","role":"moderator","text":"半"}\n\n']));
-
-    await expect(
-      consumeTurnStream(
-        state,
-        "moderator_open",
-        {},
-        {
-          onToken: vi.fn(),
-          onTurnComplete: vi.fn(),
-          onDispatch: vi.fn(),
-          onMemory: vi.fn(),
-          onSynthesis: vi.fn(),
-          onError: vi.fn(),
-        },
-        new AbortController().signal
-      )
-    ).rejects.toThrow("连接中断");
-  });
-
-  it("fails fast on mismatched streamed role", async () => {
-    fetchMock.mockResolvedValue(
-      createSseResponse(['data: {"type":"token","role":"moderator","text":"串线"}\n\n', 'data: {"type":"done"}\n\n'])
+    await expect(consumeAdvanceStream(state, "continue", handlers, new AbortController().signal)).rejects.toThrow(
+      "服务忙"
     );
-
-    await expect(
-      consumeTurnStream(
-        state,
-        "participant",
-        { skillId: "skill-a" },
-        {
-          onToken: vi.fn(),
-          onTurnComplete: vi.fn(),
-          onDispatch: vi.fn(),
-          onMemory: vi.fn(),
-          onSynthesis: vi.fn(),
-          onError: vi.fn(),
-        },
-        new AbortController().signal
-      )
-    ).rejects.toThrow("流式上下文错位");
   });
 
-  it("persists state without surfacing network failures", async () => {
+  it("rejects a stream that closes before a committed state", async () => {
+    fetchMock.mockResolvedValue(createSseResponse(['data: {"type":"token","role":"moderator","text":"半"}\n\n']));
+    await expect(consumeAdvanceStream(state, "continue", handlers, new AbortController().signal)).rejects.toThrow(
+      "连接中断"
+    );
+  });
+
+  it("persists a local snapshot without surfacing network failures", async () => {
     fetchMock.mockRejectedValueOnce(new Error("offline"));
     await expect(persistRoundtableState(state)).resolves.toBeUndefined();
   });
