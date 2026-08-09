@@ -1,10 +1,17 @@
 "use client";
 
-import { useEffect, useRef, memo } from "react";
-import { motion, useReducedMotion } from "framer-motion";
-import type { TranscriptEntry } from "@/lib/spec/schema";
-import { MarkdownContent } from "./markdown-content";
+import { memo, useMemo } from "react";
+import { AudioWaveform, CheckCircle2, CircleUserRound } from "lucide-react";
+import {
+  Conversation,
+  ConversationContent,
+  ConversationEmptyState,
+  ConversationScrollButton,
+} from "@/components/ai-elements/conversation";
+import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message";
+import { Shimmer } from "@/components/ai-elements/shimmer";
 import { cn } from "@/lib/utils";
+import type { RoundtableState, TranscriptEntry } from "@/lib/spec/schema";
 
 type LiveTokens = {
   role: "moderator" | "speaker";
@@ -19,224 +26,179 @@ type Props = {
   liveTokens: LiveTokens;
   round: number;
   maxRounds: number;
+  mode: RoundtableState["mode"];
   className?: string;
 };
 
-const PALETTE = [
-  { bg: "bg-amber-50/60", ring: "border border-amber-600/30", badge: "bg-amber-600 text-white" },
-  { bg: "bg-emerald-50/60", ring: "border border-emerald-600/30", badge: "bg-emerald-600 text-white" },
-  { bg: "bg-blue-50/60", ring: "border border-blue-600/30", badge: "bg-blue-600 text-white" },
-  { bg: "bg-purple-50/60", ring: "border border-purple-600/30", badge: "bg-purple-600 text-white" },
-  { bg: "bg-rose-50/60", ring: "border border-rose-600/30", badge: "bg-rose-600 text-white" },
-  { bg: "bg-teal-50/60", ring: "border border-teal-600/30", badge: "bg-teal-600 text-white" },
-  { bg: "bg-orange-50/60", ring: "border border-orange-600/30", badge: "bg-orange-600 text-white" },
-  { bg: "bg-indigo-50/60", ring: "border border-indigo-600/30", badge: "bg-indigo-600 text-white" },
-];
-
-const speakerColorCache: Record<string, (typeof PALETTE)[number]> = {};
-
-function getSpeakerColor(skillId: string, participantIds: string[]) {
-  if (!speakerColorCache[skillId]) {
-    const idx = participantIds.indexOf(skillId);
-    speakerColorCache[skillId] = PALETTE[(idx === -1 ? 0 : idx) % PALETTE.length];
-  }
-  return speakerColorCache[skillId];
+function legacyRounds(transcript: TranscriptEntry[]) {
+  let moderatorCount = 0;
+  return transcript.map((entry) => {
+    if (entry.role === "moderator") moderatorCount += 1;
+    return Math.max(1, Math.ceil(moderatorCount / 2));
+  });
 }
 
-const MODERATOR_STYLE = {
-  bg: "bg-paper-100/60",
-  ring: "border border-cinnabar-600/30",
-  badge: "bg-cinnabar-700 text-white",
-};
-const USER_STYLE = {
-  bg: "bg-gold-50/60",
-  ring: "border border-amber-700/30",
-  badge: "bg-gold-700 text-white",
-};
-const AUTO_FOLLOW_THRESHOLD_PX = 160;
+export function deriveTranscriptRounds(transcript: TranscriptEntry[]) {
+  const fallback = legacyRounds(transcript);
+  let lastKnown = 1;
 
-function isNearBottom(target: HTMLElement, threshold = AUTO_FOLLOW_THRESHOLD_PX) {
-  return target.scrollHeight - target.scrollTop - target.clientHeight < threshold;
-}
-
-function resolveScrollTarget(container: HTMLDivElement | null) {
-  if (!container || typeof window === "undefined") return null;
-
-  const styles = window.getComputedStyle(container);
-  const containerCanScroll = /(auto|scroll)/.test(styles.overflowY) && container.scrollHeight > container.clientHeight;
-
-  if (containerCanScroll) return container;
-
-  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
-}
-
-/** Count moderator entries to derive round boundaries */
-function computeRounds(transcript: TranscriptEntry[]): number[] {
-  const rounds: number[] = [];
-  let currentRound = 1;
-  let modCount = 0;
-  for (const entry of transcript) {
-    if (entry.role === "moderator") {
-      modCount++;
-      currentRound = Math.ceil(modCount / 2);
+  return transcript.map((entry, index) => {
+    if (typeof entry.round === "number" && entry.round > 0) {
+      lastKnown = entry.round;
+      return entry.round;
     }
-    rounds.push(currentRound);
-  }
-  return rounds;
+
+    const inferred = Math.max(lastKnown, fallback[index] ?? 1);
+    lastKnown = inferred;
+    return inferred;
+  });
+}
+
+function timeLabel(ts: string) {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+}
+
+function sealText(label: string) {
+  if (label === "主持") return "主";
+  if (label === "席上（你）") return "我";
+  return label.slice(0, 2);
 }
 
 const TimelineEntry = memo(function TimelineEntry({
-  entry,
+  content,
   label,
-  style,
+  timestamp,
   isLive,
-  index,
-  reduce,
+  isUser,
 }: {
-  entry: { content: string; role: string };
+  content: string;
   label: string;
-  style: { bg: string; ring: string; badge: string };
-  isLive: boolean;
-  index: number;
-  reduce: boolean;
+  timestamp?: string;
+  isLive?: boolean;
+  isUser?: boolean;
 }) {
   return (
-    <motion.div
-      initial={reduce ? false : { opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.2, delay: reduce ? 0 : Math.min(index * 0.03, 0.3) }}
+    <Message
+      from={isUser ? "user" : "assistant"}
       className={cn(
-        "relative overflow-hidden rounded-xl p-4 transition-colors duration-300",
-        style.bg,
-        style.ring,
-        isLive && "ring-2 ring-cinnabar-600/40"
+        "max-w-none gap-0 border-b border-border/70 py-6 last:border-b-0",
+        isLive && "border-l-2 border-l-primary pl-4",
+        isUser && "ml-0"
       )}
     >
-      <div className="mb-2 flex items-center gap-2">
-        <span className={cn("inline-block rounded-lg px-2 py-0.5 text-xs font-medium", style.badge)}>{label}</span>
-        {isLive && (
-          <span className="inline-flex items-center gap-1 text-xs text-cinnabar-600">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-cinnabar-400 opacity-75" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-cinnabar-500" />
-            </span>
-            执笔中
-          </span>
-        )}
+      <div className="flex items-start gap-3 sm:gap-4">
+        <div
+          className={cn(
+            "flex size-10 shrink-0 items-center justify-center rounded-full border font-serif text-sm text-primary",
+            isLive ? "border-primary bg-primary/6" : "border-primary/65 bg-background"
+          )}
+          aria-hidden
+        >
+          {sealText(label)}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="mb-2 flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 font-sans">
+            <span className="font-medium text-foreground">{label}</span>
+            {timestamp ? <time className="text-xs text-muted-foreground">{timeLabel(timestamp)}</time> : null}
+            {isLive ? (
+              <span
+                className="ml-auto inline-flex items-center gap-1.5 text-xs font-medium text-primary"
+                aria-live="polite"
+              >
+                <AudioWaveform className="size-3.5" aria-hidden />
+                正在发言
+              </span>
+            ) : (
+              <span className="ml-auto inline-flex items-center gap-1 text-xs text-muted-foreground">
+                <CheckCircle2 className="size-3.5" aria-hidden />
+                已陈词
+              </span>
+            )}
+          </div>
+          <MessageContent
+            className={cn(
+              "w-full max-w-none gap-0 overflow-visible bg-transparent p-0 font-serif text-[15px] leading-8 text-foreground sm:text-base",
+              isUser && "ml-0 rounded-none border-l-2 border-border bg-transparent px-4 py-0"
+            )}
+          >
+            {content ? (
+              <MessageResponse className="prose-roundtable">{content}</MessageResponse>
+            ) : (
+              <Shimmer className="font-sans text-sm">正在推演本席观点…</Shimmer>
+            )}
+          </MessageContent>
+        </div>
       </div>
-      <div className="prose-roundtable">
-        <MarkdownContent content={entry.content} streaming={isLive} />
-      </div>
-    </motion.div>
+    </Message>
   );
 });
 
-export function Timeline({ transcript, participantIds, skillTitle, liveTokens, maxRounds, className }: Props) {
-  const reduce = useReducedMotion();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const autoFollowRef = useRef(true);
-  const rounds = computeRounds(transcript);
-
-  useEffect(() => {
-    const updateAutoFollow = () => {
-      const target = resolveScrollTarget(containerRef.current);
-      if (!target) return;
-      autoFollowRef.current = isNearBottom(target);
-    };
-
-    updateAutoFollow();
-
-    const container = containerRef.current;
-    container?.addEventListener("scroll", updateAutoFollow, { passive: true });
-    window.addEventListener("scroll", updateAutoFollow, { passive: true });
-    window.addEventListener("resize", updateAutoFollow);
-
-    return () => {
-      container?.removeEventListener("scroll", updateAutoFollow);
-      window.removeEventListener("scroll", updateAutoFollow);
-      window.removeEventListener("resize", updateAutoFollow);
-    };
-  }, []);
-
-  useEffect(() => {
-    const target = resolveScrollTarget(containerRef.current);
-    if (!target || !autoFollowRef.current) return;
-
-    const frame = window.requestAnimationFrame(() => {
-      target.scrollTo({
-        top: target.scrollHeight,
-        behavior: liveTokens ? "auto" : "smooth",
-      });
-    });
-
-    return () => window.cancelAnimationFrame(frame);
-  }, [transcript.length, liveTokens]);
+export function Timeline({ transcript, skillTitle, liveTokens, round, maxRounds, mode, className }: Props) {
+  const rounds = useMemo(() => deriveTranscriptRounds(transcript), [transcript]);
+  const roundLabel = mode === "debate" ? "交锋" : "会谈";
 
   return (
-    <div ref={containerRef} className={cn("space-y-3 px-px py-px", className)}>
-      {transcript.map((entry, i) => {
-        const entryRound = rounds[i];
-        const previousRound = i === 0 ? 0 : rounds[i - 1];
-        const showRoundDivider = entryRound > previousRound;
+    <Conversation className={cn("min-h-0", className)}>
+      <ConversationContent className="gap-0 px-4 py-2 sm:px-8">
+        {transcript.map((entry, index) => {
+          const entryRound = rounds[index] ?? 1;
+          const previousRound = index === 0 ? 0 : (rounds[index - 1] ?? 0);
+          const label =
+            entry.role === "moderator"
+              ? "主持"
+              : entry.role === "user"
+                ? "席上（你）"
+                : entry.skillId
+                  ? skillTitle(entry.skillId)
+                  : "列席";
 
-        let label: string;
-        let style: { bg: string; ring: string; badge: string };
-
-        if (entry.role === "moderator") {
-          label = "主持";
-          style = MODERATOR_STYLE;
-        } else if (entry.role === "user") {
-          label = "席上（你）";
-          style = USER_STYLE;
-        } else {
-          label = entry.skillId ? skillTitle(entry.skillId) : "发言者";
-          style = getSpeakerColor(entry.skillId ?? "?", participantIds);
-        }
-
-        return (
-          <div key={i}>
-            {showRoundDivider && (
-              <div className="flex items-center gap-3 py-2">
-                <div className="h-px flex-1 bg-ink-200/40" />
-                <span className="text-xs text-ink-500">
-                  第 {entryRound} / {maxRounds} 轮
-                </span>
-                <div className="h-px flex-1 bg-ink-200/40" />
-              </div>
-            )}
-            <TimelineEntry entry={entry} label={label} style={style} isLive={false} index={i} reduce={!!reduce} />
-          </div>
-        );
-      })}
-
-      {liveTokens &&
-        (() => {
-          let label: string;
-          let style: { bg: string; ring: string; badge: string };
-          if (liveTokens.role === "moderator") {
-            label = "主持";
-            style = MODERATOR_STYLE;
-          } else {
-            label = liveTokens.skillId ? skillTitle(liveTokens.skillId) : "发言者";
-            style = getSpeakerColor(liveTokens.skillId ?? "?", participantIds);
-          }
           return (
-            <TimelineEntry
-              entry={{ content: liveTokens.text, role: liveTokens.role }}
-              label={label}
-              style={style}
-              isLive={true}
-              index={transcript.length}
-              reduce={!!reduce}
-            />
+            <div key={entry.id ?? `${entry.ts}-${index}`}>
+              {entryRound > previousRound ? (
+                <div className="flex items-center gap-3 py-5" aria-label={`第 ${entryRound} 轮`}>
+                  <span className="h-px flex-1 bg-border" />
+                  <span className="font-serif text-base tracking-[0.16em] text-primary sm:text-lg">
+                    第 {entryRound} 轮 · {roundLabel}
+                  </span>
+                  <span className="h-px flex-1 bg-border" />
+                </div>
+              ) : null}
+              <TimelineEntry
+                content={entry.content}
+                label={label}
+                timestamp={entry.ts}
+                isUser={entry.role === "user"}
+              />
+            </div>
           );
-        })()}
+        })}
 
-      {transcript.length === 0 && !liveTokens && (
-        <div className="flex min-h-[200px] items-center justify-center text-sm text-ink-600 lg:min-h-[400px]">
-          选好议题与列席，点「开席」即可开始。
-        </div>
-      )}
-    </div>
+        {liveTokens ? (
+          <TimelineEntry
+            content={liveTokens.text}
+            label={
+              liveTokens.role === "moderator" ? "主持" : liveTokens.skillId ? skillTitle(liveTokens.skillId) : "列席"
+            }
+            isLive
+          />
+        ) : null}
+
+        {transcript.length === 0 && !liveTokens ? (
+          <ConversationEmptyState
+            className="min-h-[420px]"
+            icon={<CircleUserRound className="size-8" />}
+            title="席位尚静"
+            description="在开席设置中写下议题、选择列席，然后开始第一轮。"
+          />
+        ) : null}
+
+        {round >= maxRounds && transcript.length > 0 ? (
+          <p className="py-6 text-center font-sans text-xs text-muted-foreground">议定轮次已走完，可钤印结案。</p>
+        ) : null}
+      </ConversationContent>
+      <ConversationScrollButton className="bottom-3 z-10 size-9 bg-background/95" />
+    </Conversation>
   );
 }

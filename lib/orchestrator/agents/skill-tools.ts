@@ -1,4 +1,4 @@
-import { tool } from "@langchain/core/tools";
+import { tool } from "ai";
 import { z } from "zod";
 import fs from "node:fs";
 import path from "node:path";
@@ -17,25 +17,26 @@ function safePath(skillDir: string, relPath: string): string {
 
 /** 为单个 skill 目录创建沙箱内的只读文件工具 */
 export function createSkillTools(skillDir: string) {
-  const readFile = tool(
-    ({ filePath }) => {
+  const readFile = tool({
+    description: "读取当前 skill 目录下的文件。传入相对路径，如 SKILL.md 或 references/research/01-writings.md",
+    inputSchema: z.object({
+      filePath: z.string().describe("相对于 skill 根目录的文件路径"),
+    }),
+    execute: ({ filePath }) => {
       const abs = safePath(skillDir, filePath);
       if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
         return `错误：文件不存在 — ${filePath}`;
       }
       return fs.readFileSync(abs, "utf8");
     },
-    {
-      name: "file_read",
-      description: "读取当前 skill 目录下的文件。传入相对路径，如 SKILL.md 或 references/research/01-writings.md",
-      schema: z.object({
-        filePath: z.string().describe("相对于 skill 根目录的文件路径"),
-      }),
-    }
-  );
+  });
 
-  const listFiles = tool(
-    ({ dirPath }) => {
+  const listFiles = tool({
+    description: "列出当前 skill 目录（或其子目录）下的文件与文件夹",
+    inputSchema: z.object({
+      dirPath: z.string().optional().describe("相对子目录路径，不传则列出根目录"),
+    }),
+    execute: ({ dirPath }) => {
       const abs = dirPath ? safePath(skillDir, dirPath) : skillDir;
       if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
         return `错误：目录不存在 — ${dirPath ?? "."}`;
@@ -43,14 +44,7 @@ export function createSkillTools(skillDir: string) {
       const entries = fs.readdirSync(abs, { withFileTypes: true });
       return entries.map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).join("\n");
     },
-    {
-      name: "list_files",
-      description: "列出当前 skill 目录（或其子目录）下的文件与文件夹",
-      schema: z.object({
-        dirPath: z.string().optional().describe("相对子目录路径，不传则列出根目录"),
-      }),
-    }
-  );
+  });
 
-  return [readFile, listFiles] as const;
+  return { file_read: readFile, list_files: listFiles } as const;
 }

@@ -3,6 +3,7 @@ import { FadeIn } from "./motion-root";
 import { InkMark } from "@/components/brand/ink-mark";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { NavUser } from "./nav-user";
+import { MobileNavMenu } from "./mobile-nav-menu";
 import { cn } from "@/lib/utils";
 
 const navClass =
@@ -21,7 +22,7 @@ export async function AppNav() {
   return (
     <FadeIn>
       <nav className="divider-b bg-paper-50/90 backdrop-blur-sm">
-        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+        <div className="mx-auto flex h-16 w-full max-w-[1600px] items-center justify-between gap-3 px-4 sm:px-6">
           <Link
             href="/"
             className="flex items-center gap-2.5 font-serif text-lg tracking-widest text-ink-900 transition-opacity duration-150 hover:opacity-80"
@@ -29,7 +30,7 @@ export async function AppNav() {
             <InkMark className="size-9 text-ink-800" />
             <span>圆桌</span>
           </Link>
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="hidden items-center gap-4 sm:flex">
             <Link href="/" className={navClass}>
               序
             </Link>
@@ -61,6 +62,9 @@ export async function AppNav() {
                 登入
               </Link>
             )}
+          </div>
+          <div className="sm:hidden">
+            <MobileNavMenu signedIn={!!email} />
           </div>
         </div>
       </nav>

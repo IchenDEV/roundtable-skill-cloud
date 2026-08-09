@@ -1,12 +1,11 @@
 import path from "node:path";
-import { createReactAgent } from "@langchain/langgraph/prebuilt";
+import { stepCountIs, ToolLoopAgent } from "ai";
 import type { LlmRuntime } from "../../llm/types";
 import type { StreamEvent } from "../../spec/schema";
 import type { SkillManifest } from "../../skills/types";
-import { toLangChainModel } from "../../llm/to-langchain-model";
+import { createLanguageModel } from "../../llm/create-language-model";
 import { chatComplete } from "../../llm/stream-chat";
 import { createSkillTools } from "./skill-tools";
-import { extractMessageText } from "./extract-message-text";
 import { buildDebateUserMessage, buildSystemPrompt, buildUserMessage } from "./participant-prompt";
 import { hasParticipantBoundaryViolation } from "./role-guard";
 
@@ -38,71 +37,11 @@ function resolveSkillDir(dirPath: string): string {
   return abs;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function collectVisibleFallbackCandidates(source: Record<string, unknown> | undefined) {
-  if (!source) return [];
-  return [
-    source.content,
-    source.output_text,
-    source.output,
-    source.text,
-    source.value,
-    source.message,
-    source.messages,
-    source.parts,
-    source.items,
-    source.completion,
-  ];
-}
-
-function extractVisibleAssistantText(message: unknown): string {
-  if (!isRecord(message)) return "";
-
-  const maybeGetType = message.getType;
-  if (typeof maybeGetType === "function" && maybeGetType.call(message) === "tool") {
-    return "";
-  }
-
-  if ("tool_call_id" in message) return "";
-
-  const toolCallChunks = message.tool_call_chunks;
-  if (Array.isArray(toolCallChunks) && toolCallChunks.length > 0) {
-    return "";
-  }
-
-  const primary = "content" in message ? extractMessageText(message.content) : "";
-  if (primary) return primary;
-
-  const fallbackFields: unknown[] = [
-    "text" in message ? message.text : undefined,
-    ...collectVisibleFallbackCandidates(
-      "additional_kwargs" in message && isRecord(message.additional_kwargs) ? message.additional_kwargs : undefined
-    ),
-    ...collectVisibleFallbackCandidates("kwargs" in message && isRecord(message.kwargs) ? message.kwargs : undefined),
-    ...collectVisibleFallbackCandidates(
-      "lc_kwargs" in message && isRecord(message.lc_kwargs) ? message.lc_kwargs : undefined
-    ),
-    ...collectVisibleFallbackCandidates(
-      "response_metadata" in message && isRecord(message.response_metadata) ? message.response_metadata : undefined
-    ),
-  ];
-
-  for (const candidate of fallbackFields) {
-    const text = extractMessageText(candidate);
-    if (text) return text;
-  }
-
-  return "";
-}
-
 /* ------------------------------------------------------------------ */
-/*  Streaming bridge: LangChain ReAct agent → StreamEvent              */
+/*  Streaming bridge: Vercel AI SDK ToolLoopAgent → StreamEvent        */
 /* ------------------------------------------------------------------ */
 
-async function* streamReactAgent(
+async function* streamToolAgent(
   runtime: LlmRuntime,
   model: string,
   skill: SkillRow,
@@ -111,27 +50,23 @@ async function* streamReactAgent(
   participantNames: string[],
   signal?: AbortSignal
 ): AsyncGenerator<StreamEvent> {
-  const llm = toLangChainModel(runtime, model);
   const absDir = resolveSkillDir(skill.dirPath);
   const tools = createSkillTools(absDir);
 
-  const agent = createReactAgent({
-    llm,
-    tools: [...tools],
-    stateModifier: buildSystemPrompt(displayName),
+  const agent = new ToolLoopAgent({
+    model: createLanguageModel(runtime, model),
+    tools,
+    instructions: `${buildSystemPrompt(displayName)}\n\n先静默读取 SKILL.md，并只在确有必要时继续查阅本席目录内的参考材料。工具调用过程不写进席上发言。`,
+    stopWhen: stepCountIs(12),
+    maxOutputTokens: 8192,
   });
 
   let fullText = "";
 
   try {
-    const stream = await agent.stream(
-      { messages: [{ role: "user" as const, content: userContent }] },
-      { streamMode: "messages", recursionLimit: 20, signal }
-    );
+    const result = await agent.stream({ prompt: userContent, abortSignal: signal });
 
-    for await (const chunk of stream) {
-      const msg = Array.isArray(chunk) ? chunk[0] : chunk;
-      const text = extractVisibleAssistantText(msg);
+    for await (const text of result.textStream) {
       if (text) {
         fullText += text;
         yield { type: "token", role: "speaker", skillId: skill.skillId, text };
@@ -144,6 +79,8 @@ async function* streamReactAgent(
     const message = err instanceof Error ? err.message : "Agent execution failed";
     throw new Error(`[${skill.skillId}] ${message}`);
   }
+
+  if (signal?.aborted) return;
 
   if (hasParticipantBoundaryViolation(fullText, displayName, participantNames)) {
     const repaired = (
@@ -195,7 +132,7 @@ export async function* streamParticipantTurn(
   const participantNames = Array.isArray(participantNamesOrSignal) ? participantNamesOrSignal : [];
   const actualSignal = isAbortSignalLike(participantNamesOrSignal) ? participantNamesOrSignal : signal;
   const userContent = buildUserMessage(formattedTranscript, displayName, userInterjectionNote);
-  yield* streamReactAgent(runtime, model, skill, userContent, displayName, participantNames, actualSignal);
+  yield* streamToolAgent(runtime, model, skill, userContent, displayName, participantNames, actualSignal);
 }
 
 /** 辩论模式列席代理 */
@@ -222,5 +159,5 @@ export async function* streamDebateParticipantTurn(
     target,
     directive
   );
-  yield* streamReactAgent(runtime, model, skill, userContent, displayName, participantNames, actualSignal);
+  yield* streamToolAgent(runtime, model, skill, userContent, displayName, participantNames, actualSignal);
 }

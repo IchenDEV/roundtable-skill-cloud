@@ -9,6 +9,10 @@ function timestamp() {
   return new Date().toISOString();
 }
 
+function idempotencyKey() {
+  return crypto.randomUUID();
+}
+
 export function createRoundCheckpoint(
   nextStep: TurnStep = "moderator_open",
   options: { steps?: DispatchStep[]; stepIndex?: number; message?: string } = {}
@@ -16,6 +20,7 @@ export function createRoundCheckpoint(
   return {
     kind: "round",
     nextStep,
+    idempotencyKey: idempotencyKey(),
     steps: options.steps,
     stepIndex: options.stepIndex,
     message: options.message,
@@ -27,6 +32,7 @@ export function createSynthesisCheckpoint(message?: string): RoundtableRunCheckp
   return {
     kind: "synthesis",
     nextStep: "synthesis",
+    idempotencyKey: idempotencyKey(),
     message,
     updatedAt: timestamp(),
   };

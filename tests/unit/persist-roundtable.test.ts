@@ -73,7 +73,18 @@ describe("persistRoundtableState", () => {
         p_mode: "debate",
         p_participant_skill_ids: ["sk1"],
         p_run_checkpoint: state.runCheckpoint,
-        p_messages: [{ role: "moderator", skill_id: null, content: "c", content_hash: null, position_idx: 0 }],
+        p_messages: [
+          {
+            message_id: null,
+            role: "moderator",
+            skill_id: null,
+            content: "c",
+            content_hash: null,
+            round_no: null,
+            turn_step: null,
+            position_idx: 0,
+          },
+        ],
       })
     );
   });

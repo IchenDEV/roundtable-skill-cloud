@@ -1,6 +1,6 @@
 "use client";
 
-import { SynthesisDialog } from "@/components/roundtable/synthesis-dialog";
+import { RoundtableSynthesisArtifact } from "@/components/roundtable/roundtable-synthesis-artifact";
 import { SessionErrorCard } from "@/components/roundtable/session-error-card";
 import { SessionUserPanel } from "@/components/roundtable/session-user-panel";
 import { CourtroomStage } from "@/components/court/courtroom-stage";
@@ -101,7 +101,7 @@ export function CourtroomMainPanel({
         onResume={onResume}
         onRefresh={onRefresh}
       />
-      {state?.synthesis ? <SynthesisDialog content={state.synthesis} /> : null}
+      {state?.synthesis ? <RoundtableSynthesisArtifact topic={state.topic} content={state.synthesis} /> : null}
     </div>
   );
 }

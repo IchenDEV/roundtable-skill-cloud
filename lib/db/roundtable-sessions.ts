@@ -1,6 +1,6 @@
 import "server-only";
 import type { RoundtableState, TranscriptEntry } from "../spec/schema";
-import { roundtablePhaseSchema, roundtableRunCheckpointSchema } from "../spec/schema";
+import { roundtablePhaseSchema, roundtableRunCheckpointSchema, turnStepSchema } from "../spec/schema";
 import type { SessionListItem } from "../roundtable/session-types";
 import type { ServerUserContext } from "../server/request-context";
 
@@ -13,10 +13,13 @@ function parsePhase(raw: string) {
 
 function rowToTranscript(
   rows: {
+    message_id: string | null;
     role: string;
     skill_id: string | null;
     content: string;
     content_hash: string | null;
+    round_no: number | null;
+    turn_step: string | null;
     created_at: string;
   }[]
 ): TranscriptEntry[] {
@@ -24,10 +27,13 @@ function rowToTranscript(
     const role =
       r.role === "moderator" || r.role === "speaker" || r.role === "system" || r.role === "user" ? r.role : "system";
     return {
+      id: r.message_id ?? undefined,
       role,
       skillId: r.skill_id ?? undefined,
       content: r.content,
       contentHashSnapshot: r.content_hash ?? undefined,
+      round: r.round_no ?? undefined,
+      step: turnStepSchema.safeParse(r.turn_step).success ? turnStepSchema.parse(r.turn_step) : undefined,
       ts: r.created_at,
     };
   });
@@ -76,7 +82,7 @@ export async function getRoundtableSessionState(
   const { data: sess, error: sErr } = await supabase
     .from("roundtable_sessions")
     .select(
-      "id, topic, mode, participant_skill_ids, max_rounds, current_round, phase, moderator_memory, synthesis, run_checkpoint"
+      "id, topic, mode, participant_skill_ids, max_rounds, current_round, phase, moderator_memory, synthesis, run_checkpoint, version"
     )
     .eq("id", sessionId)
     .eq("user_id", userId)
@@ -89,7 +95,7 @@ export async function getRoundtableSessionState(
 
   const { data: msgs, error: mErr } = await supabase
     .from("roundtable_messages")
-    .select("role, skill_id, content, content_hash, created_at")
+    .select("message_id, role, skill_id, content, content_hash, round_no, turn_step, created_at")
     .eq("session_id", sessionId)
     .order("position_idx", { ascending: true });
 
@@ -100,6 +106,7 @@ export async function getRoundtableSessionState(
 
   return {
     sessionId: sess.id,
+    version: sess.version ?? 0,
     mode: sess.mode === "debate" ? ("debate" as const) : ("discussion" as const),
     topic: sess.topic,
     round: sess.current_round,
@@ -111,6 +118,26 @@ export async function getRoundtableSessionState(
     synthesis: sess.synthesis ?? undefined,
     runCheckpoint: parseRunCheckpoint(sess.run_checkpoint),
   };
+}
+
+export async function getReplayedRoundtableStep(
+  ctx: ServerUserContext,
+  sessionId: string,
+  idempotencyKey: string
+): Promise<RoundtableState | null> {
+  const { data, error } = await ctx.supabase
+    .from("roundtable_sessions")
+    .select("last_idempotency_key")
+    .eq("id", sessionId)
+    .eq("user_id", ctx.userId)
+    .maybeSingle();
+
+  if (error) {
+    console.error("get step replay", error.message);
+    return null;
+  }
+  if (data?.last_idempotency_key !== idempotencyKey) return null;
+  return getRoundtableSessionState(ctx, sessionId);
 }
 
 export async function deleteRoundtableSession(ctx: ServerUserContext, sessionId: string): Promise<boolean> {

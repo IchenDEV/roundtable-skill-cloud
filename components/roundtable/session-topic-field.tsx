@@ -1,5 +1,8 @@
 "use client";
 
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+
 type Props = {
   label: string;
   value: string;
@@ -9,14 +12,17 @@ type Props = {
 
 export function SessionTopicField({ label, value, rows = 2, onChange }: Props) {
   return (
-    <label className="block text-sm text-ink-700">
-      <span className="mb-1 block text-ink-900">{label}</span>
-      <textarea
+    <div className="flex flex-col gap-2">
+      <Label htmlFor="roundtable-topic" className="text-xs font-medium tracking-[0.08em] text-muted-foreground">
+        {label}
+      </Label>
+      <Textarea
+        id="roundtable-topic"
         value={value}
         rows={rows}
         onChange={(event) => onChange(event.target.value)}
-        className="w-full rounded-xl border border-ink-200/60 bg-paper-50 px-3 py-2 text-ink-900 outline-none focus:ring-1 focus:ring-gold-500"
+        className="min-h-20 resize-none border-0 bg-transparent px-0 py-0 font-serif text-xl leading-8 text-foreground shadow-none focus-visible:border-0 focus-visible:ring-0"
       />
-    </label>
+    </div>
   );
 }

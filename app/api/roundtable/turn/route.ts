@@ -1,13 +1,15 @@
-import { runSingleTurn } from "@/lib/orchestrator/run-single-turn";
+import { advanceRoundtableTurn } from "@/lib/orchestrator/advance-roundtable-turn";
+import { getReplayedRoundtableStep } from "@/lib/db/roundtable-sessions";
 import { loadSkillManifest } from "@/lib/skills/load-manifest";
 import { resolveLlm } from "@/lib/server/resolve-llm";
 import {
   buildServerRequestContext,
+  asServerUserContext,
   jsonError,
   normalizeUpstreamLlmError,
   requireAuthenticatedUser,
 } from "@/lib/server/request-context";
-import { turnRequestSchema } from "@/lib/spec/schema";
+import { advanceTurnRequestSchema } from "@/lib/spec/schema";
 import { beginStreamSlot, endStreamSlot, takeStreamRateToken } from "@/lib/server/rate-limit-stream";
 import { parseJsonBody } from "@/lib/server/parse-json-body";
 
@@ -19,7 +21,7 @@ function encodeSSE(obj: unknown) {
 }
 
 export async function POST(req: Request) {
-  const body = await parseJsonBody(req, turnRequestSchema);
+  const body = await parseJsonBody(req, advanceTurnRequestSchema);
   if (!body.ok) {
     return jsonError(body.error, body.status);
   }
@@ -31,6 +33,20 @@ export async function POST(req: Request) {
     unauthenticatedMessage: "请先登入并在砚台钤印。",
   });
   if (authError) return authError;
+
+  const userContext = asServerUserContext(ctx);
+  const replayKey = request.state.runCheckpoint?.idempotencyKey;
+  if (userContext && request.state.sessionId && replayKey) {
+    const replayed = await getReplayedRoundtableStep(userContext, request.state.sessionId, replayKey);
+    if (replayed) {
+      return new Response(encodeSSE({ type: "state_complete", state: replayed }) + encodeSSE({ type: "done" }), {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+        },
+      });
+    }
+  }
 
   const guardKey = ctx.guardKey ?? "unknown";
 
@@ -78,7 +94,13 @@ export async function POST(req: Request) {
 
       abortSignal.addEventListener("abort", onAbort, { once: true });
       try {
-        for await (const ev of runSingleTurn({ request, manifest, resolved, signal: abortSignal })) {
+        for await (const ev of advanceRoundtableTurn({
+          request,
+          manifest,
+          resolved,
+          userContext,
+          signal: abortSignal,
+        })) {
           if (abortSignal.aborted) break;
           controller.enqueue(enc.encode(encodeSSE(ev)));
         }

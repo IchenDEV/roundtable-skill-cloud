@@ -1,95 +1,92 @@
 # 圆桌架构总览
 
-> 当前实现以「每步一个 SSE」的圆桌编排为主，文档只记录仍在生效的运行路径。
+> 当前主路径是「服务端确定下一步 → 单步 SSE → 版本化提交 → 客户端接收已提交状态」。重编排与流式执行统一运行在 Node.js。
 
 ## 总体结构
 
-- 前端负责持有 `RoundtableState`，按步骤串起主持开场、列席发言、主持收束与最终结案。
-- 服务端默认运行在 Node.js 上；重编排与流式输出都不走 Edge。
-- Skill 运行时来源有两层：
-  - `skills-superman/skills/`：外部 skill 源，构建时优先扫描
-  - `skills/`：本仓自管 skill，用于补充与覆盖
-- 构建脚本会把两层来源汇总进 `.generated/skills-manifest.json`，运行时由 `loadSkillManifest()` 读取。
+- 前端负责呈现状态、收集席间插话和连续请求下一步；不再自行拼装已完成的 transcript。
+- 服务端依据 `runCheckpoint` 确定本次唯一步骤，运行模型，并在持久化成功后返回 `state_complete`。
+- 模型层统一使用 Vercel AI SDK：文本流走 `streamText`，结构化输出走 `Output.object`，列席代理走 `ToolLoopAgent`。
+- UI 基础交互来自 shadcn/ui；会谈时间线、输入、计划、队列、检查点、成果与席势图来自 AI Elements。
+- Skill 只从 `skills-superman/skills/` 与 `skills/` 读取，构建后汇总到 `.generated/skills-manifest.json`。
 
-## 当前主执行路径
+## 单步执行路径
 
-### 推荐路径：Per-turn SSE
+主入口是 `POST /api/roundtable/turn`：
 
-主流程入口是 `POST /api/roundtable/turn`：
+1. 用 `advanceTurnRequestSchema` 校验状态和 `continue | seal` 命令。
+2. 验证登录、并发槽与速率限制。
+3. 若幂等键已提交，直接返回数据库中的已提交状态，不重复调用模型。
+4. `prepareStateForAdvance()` 补齐检查点和幂等键。
+5. `requestForPreparedState()` 从检查点确定唯一的 `TurnRequest`。
+6. `runSingleTurn()` 流式执行主持开场、列席发言、主持评议、轮末收束或结案。
+7. `applyTurnOutcome()` 在服务端生成下一状态。
+8. `persist_roundtable_step` 以 `expected_version + idempotency_key` 原子提交会话和新增消息。
+9. SSE 最后发送 `state_complete`；客户端只有收到该事件才采用新状态。
 
-1. 校验请求体与鉴权状态
-2. 加载 skill manifest
-3. 解析当前执笔后端与模型
-4. 调用 `runSingleTurn()`
-5. 将单步事件以 SSE 持续推给前端
+对应文件：
 
-`runSingleTurn()` 支持四种步骤：
-
-- `moderator_open`
-- `participant`
-- `moderator_wrap`
-- `synthesis`
-
-对应前端主编排入口：
-
-- `app/roundtable/roundtable-client.tsx`
-- `components/roundtable/use-roundtable-session.ts`
+- `app/api/roundtable/turn/route.ts`
+- `lib/orchestrator/advance-roundtable-turn.ts`
+- `lib/orchestrator/advance-roundtable-state.ts`
+- `lib/orchestrator/run-single-turn.ts`
 - `components/roundtable/use-roundtable-orchestrator.ts`
 
-### 兼容路径：整轮流式
-
-`POST /api/roundtable/stream` 仍然保留，用于兼容旧入口：
-
-- 讨论模式走 `runRoundtableGraph()`
-- 辩论模式走 `runRoundtableDebate()`
-
-该路径不是推荐的新功能接入面，但本轮未移除。
-
-## Agent 角色
+## Agent 与模型
 
 ### 主持人
 
-- 由 `lib/orchestrator/agents/moderator-agent.ts` 驱动
-- system prompt 运行时从 `content/moderator.md` 或 `content/moderator-debate.md` 读取
-- 负责开场定题、轮末收束、结案合成与主持记忆压缩
+- `lib/orchestrator/agents/moderator-agent.ts`
+- prompt 从 `content/moderator.md` / `content/moderator-debate.md` 读取
+- 负责开场、辩论评议、轮末收束、主持记忆和结构化结案
 
 ### 列席
 
-- 由 `lib/orchestrator/agents/participant-agent.ts` 驱动
-- 每席只读本席 skill 目录
-- 运行时通过 `list_files` / `read_file` 读取 `SKILL.md` 与所需 `references/`
-- 输出必须锁定在该人物第一人称视角
+- `lib/orchestrator/agents/participant-agent.ts`
+- 每席创建独立的 AI SDK `ToolLoopAgent`
+- 只提供沙箱内的 `file_read` / `list_files`，并限定在本席 skill 目录
+- 席位越界输出会进入一次修复流程；工具过程不写入会谈正文
 
-### DeepAgent 兼容名
+### BYOK 模型适配
 
-- `lib/orchestrator/run-roundtable-deepagent.ts` 仍保留
-- 当前只做兼容委托，直接转发到 `runRoundtableGraph()`
-- 产品当前不依赖独立 deep agent 实现
+- `lib/server/resolve-llm.ts` 只在服务端解密凭据
+- `lib/llm/create-language-model.ts` 映射 OpenAI、Anthropic 与 OpenAI-compatible 后端
+- 明文 API Key 不进入客户端状态、SSE、日志或分享快照
 
 ## 状态与持久化
 
-- 核心 schema 在 `lib/spec/schema.ts`
-- 会话持久化在 `lib/db/persist-roundtable.ts`
-- 旧席查询与恢复在 `lib/db/roundtable-sessions.ts`
-- 分享快照在 `lib/db/share-snapshot.ts`
+核心 schema 在 `lib/spec/schema.ts`。关键字段：
 
-圆桌状态的关键语义：
+- `version`：会话乐观并发版本
+- `runCheckpoint.idempotencyKey`：当前步骤的稳定幂等键
+- `transcript[].id / round / step`：消息身份、轮次和来源步骤
+- `phase: await_user`：允许席间插话
+- `mode: discussion | debate`：决定主持 prompt 和调度方式
 
-- `phase: "await_user"`：允许席间插话
-- `phase: "synthesis"` / `phase: "done"`：进入结案阶段
-- `mode: "discussion" | "debate"`：决定主持 prompt 与列席调度方式
+迁移 `007_durable_turns_and_append_only_messages.sql`：
 
-## 关键实现文件
+- 给会话加入 `version` 与 `last_idempotency_key`
+- 给消息加入稳定 `message_id`、`round_no`、`turn_step`
+- 按 `(session_id, message_id)` 幂等追加消息
+- 用会话版本阻止两个页面同时覆盖同一席
+- RLS 始终限定为 `auth.uid() = user_id`
 
-- `app/roundtable/roundtable-client.tsx`：圆桌页主客户端
-- `components/court/courtroom-client.tsx`：法庭页主客户端
-- `components/roundtable/timeline.tsx`：圆桌时间线
-- `lib/orchestrator/run-single-turn.ts`：单步执行器
-- `lib/orchestrator/run-roundtable-graph.ts`：讨论模式整轮执行
-- `lib/server/resolve-llm.ts`：BYOK / 开发旁路解析
+旧的 `persist_roundtable_state` 仅保留给首次检查点、错误状态和旧客户端兼容；完整步骤以 `persist_roundtable_step` 为准。
+
+## 界面结构
+
+- 左栏：议题、模式、轮次、席位与开席操作
+- 中栏：AI Elements `Conversation` 时间线与 `PromptInput`
+- 右栏：`Plan`、`Queue`、`Checkpoint`、`Artifact` 和基于 React Flow 的席势图
+- 窄屏：开席设置进入 `Sheet`；主内容用「席间 / 论势 / 结案」切换
+- 旧席、分享和公堂共用新的结构化结案 Artifact
+
+详细视觉规则见 `docs/design-system.md`。
 
 ## 维护注意
 
-- Skill 唯一允许的版本库来源是 `skills-superman/skills` 与 `skills`
-- `pnpm run build:skills` 失败时，优先检查 skill frontmatter 与 submodule 是否已初始化
-- 新功能优先接在 per-turn SSE 路径，而不是继续扩展旧的整轮流式入口
+- 新步骤必须先扩展 `turnStepSchema`、检查点 reducer、SSE schema 与数据库约束。
+- 不得在 token 流中提前写入 transcript；只提交完整发言。
+- 不得恢复客户端自行拼装服务端已完成状态的旧模式。
+- Skill frontmatter 或来源变化后必须运行 `pnpm run build:skills`。
+- 数据库迁移尚未应用的环境不能宣称 durable turn 已上线。
