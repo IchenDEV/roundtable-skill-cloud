@@ -1,14 +1,13 @@
 import Link from "next/link";
-import { InkMark, InkRipple } from "@/components/brand/ink-mark";
+import { InkMark } from "@/components/brand/ink-mark";
 
 const footLink = "text-xs text-ink-600 transition-colors hover:text-cinnabar-600";
 
 export function AppFooter() {
   const year = new Date().getFullYear();
   return (
-    <footer className="relative mt-auto divider-t bg-paper-50/85 backdrop-blur-[2px]">
-      <InkRipple className="h-5 text-ink-900 opacity-90" />
-      <div className="mx-auto w-full max-w-6xl px-4 py-10">
+    <footer className="relative mt-auto border-t border-border bg-paper-50/85 backdrop-blur-[2px]">
+      <div className="mx-auto w-full max-w-[1600px] px-4 py-10 sm:px-6">
         <div className="flex flex-col gap-6 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex gap-3">
             <InkMark className="size-11 text-ink-800" />

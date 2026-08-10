@@ -40,8 +40,8 @@ export function RoundtableMainPanel({
       aria-label="席间会谈记录"
     >
       {state ? (
-        <div className="border-b border-border px-4 py-3 sm:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="shrink-0 border-b border-border px-4 sm:px-6">
+          <div className="flex h-11 flex-wrap items-center justify-between gap-2">
             <p className="inline-flex items-center gap-2 text-sm text-success">
               <ShieldCheck className="size-4" aria-hidden />
               {streaming ? "完整发言后自动保存" : "本轮已保存，可安全离席"}
@@ -58,7 +58,7 @@ export function RoundtableMainPanel({
             ) : null}
           </div>
           {memoryOpen && state.moderatorMemory ? (
-            <p className="mt-3 border-l-2 border-primary/45 pl-3 font-serif text-xs leading-6 text-muted-foreground">
+            <p className="mb-3 border-l-2 border-primary/45 pl-3 font-serif text-xs leading-6 text-muted-foreground">
               {state.moderatorMemory}
             </p>
           ) : null}

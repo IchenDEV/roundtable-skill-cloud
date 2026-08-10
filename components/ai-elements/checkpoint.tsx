@@ -13,7 +13,7 @@ export type CheckpointProps = HTMLAttributes<HTMLDivElement>;
 export const Checkpoint = ({ className, children, ...props }: CheckpointProps) => (
   <div className={cn("flex items-center gap-0.5 overflow-hidden text-muted-foreground", className)} {...props}>
     {children}
-    <Separator />
+    <Separator className="min-w-0 w-auto flex-1 shrink" />
   </div>
 );
 
