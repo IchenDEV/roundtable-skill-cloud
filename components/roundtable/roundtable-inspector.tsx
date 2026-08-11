@@ -30,6 +30,7 @@ import { RoundtableSynthesisArtifact } from "@/components/roundtable/roundtable-
 import { deriveTranscriptRounds } from "@/components/roundtable/timeline";
 import { getSkillDisplay } from "@/lib/skills/skill-display";
 import { phaseInWords } from "@/lib/roundtable/phase-label";
+import { cn } from "@/lib/utils";
 import type { RoundtableActiveTurn } from "@/lib/roundtable/active-turn";
 import type { DispatchStep, RoundtableState } from "@/lib/spec/schema";
 
@@ -103,7 +104,7 @@ export function RoundtableInspector({
     <Tabs
       value={tab}
       onValueChange={(value) => setTab(value as InspectorTab)}
-      className={className}
+      className={cn("gap-0", className)}
       aria-label="圆桌执行状态"
     >
       {showTabs ? (
